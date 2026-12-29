@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "lib/jxl/base/bits.h"
+#include "lib/jxl/base/common.h"
 #include "lib/jxl/base/compiler_specific.h"
 #include "lib/jxl/base/status.h"
 #include "lib/jxl/field_encodings.h"
@@ -73,24 +74,42 @@ struct State {
   std::vector<int32_t> error;
   const Header &header;
 
-  // Allows to approximate division by a number from 1 to 64.
-  //  for (int i = 0; i < 64; i++) divlookup[i] = (1 << 24) / (i + 1);
+  // Precompute the products for all four-bit header weights. Truncate
+  // each reciprocal before multiplying to preserve the original rounding.
+  using DivRow = std::array<uint32_t, 64>;
+  template <size_t... I>
+  static constexpr DivRow MakeDivRow(uint32_t w, index_sequence<I...>) {
+    return {{(w * ((1u << 24) / (static_cast<uint32_t>(I) + 1)))...}};
+  }
 
-  const uint32_t divlookup[64] = {
-      16777216, 8388608, 5592405, 4194304, 3355443, 2796202, 2396745, 2097152,
-      1864135,  1677721, 1525201, 1398101, 1290555, 1198372, 1118481, 1048576,
-      986895,   932067,  883011,  838860,  798915,  762600,  729444,  699050,
-      671088,   645277,  621378,  599186,  578524,  559240,  541200,  524288,
-      508400,   493447,  479349,  466033,  453438,  441505,  430185,  419430,
-      409200,   399457,  390167,  381300,  372827,  364722,  356962,  349525,
-      342392,   335544,  328965,  322638,  316551,  310689,  305040,  299593,
-      294337,   289262,  284359,  279620,  275036,  270600,  266305,  262144};
+  template <size_t... W>
+  static constexpr std::array<DivRow, 16> MakeDivTable(index_sequence<W...>) {
+    return {{MakeDivRow(W, make_index_sequence<64>())...}};
+  }
+
+  static JXL_INLINE const DivRow &DivLookup(uint32_t w) {
+    static constexpr auto table = MakeDivTable(make_index_sequence<16>());
+    JXL_DASSERT(w < table.size());
+    return table[w];
+  }
+
+  const DivRow *weighted_div[kNumPredictors];
+
+  // One-based reciprocals for the normalized weight sum (1..31).
+  const uint32_t sum_div[32] = {
+      0,       16777216, 8388608, 5592405, 4194304, 3355443, 2796202, 2396745,
+      2097152, 1864135,  1677721, 1525201, 1398101, 1290555, 1198372, 1118481,
+      1048576, 986895,   932067,  883011,  838860,  798915,  762600,  729444,
+      699050,  671088,   645277,  621378,  599186,  578524,  559240,  541200};
 
   constexpr static pixel_type_w AddBits(pixel_type_w x) {
     return static_cast<uint64_t>(x) << kPredExtraBits;
   }
 
   State(const Header &header, size_t xsize, size_t ysize) : header(header) {
+    for (size_t i = 0; i < kNumPredictors; ++i) {
+      weighted_div[i] = &DivLookup(header.w[i]);
+    }
     // Extra margin to avoid out-of-bounds writes.
     // All have space for two rows of data.
     for (auto &pred_error : pred_errors) {
@@ -99,11 +118,11 @@ struct State {
     error.resize((xsize + 2) * 2);
   }
 
-  // Approximates 4+(maxweight<<24)/(x+1), avoiding division
-  JXL_INLINE uint32_t ErrorWeight(uint64_t x, uint32_t maxweight) const {
-    int shift = static_cast<int>(FloorLog2Nonzero(x + 1)) - 5;
-    if (shift < 0) shift = 0;
-    return 4 + ((maxweight * divlookup[x >> shift]) >> shift);
+  // Approximates 4+(header.w[i]<<24)/(x+1), avoiding division
+  JXL_INLINE uint32_t ErrorWeight(uint64_t x, size_t i) const {
+    // Setting bit 5 clamps the logarithm to at least 5.
+    const size_t shift = FloorLog2Nonzero((x + 1) | 32) - 5;
+    return 4 + ((*weighted_div[i])[x >> shift] >> shift);
   }
 
   // Approximates the weighted average of the input values with the given
@@ -116,10 +135,11 @@ struct State {
       weight_sum += w[i];
     }
     JXL_DASSERT(weight_sum > 15);
-    uint32_t log_weight = FloorLog2Nonzero(weight_sum);  // at least 4.
+    // floor(log2(weight_sum)) - 4, since weight_sum is at least 16.
+    const uint32_t shift = 27 - Num0BitsAboveMS1Bit_Nonzero(weight_sum);
     weight_sum = 0;
     for (size_t i = 0; i < kNumPredictors; i++) {
-      w[i] >>= log_weight - 4;
+      w[i] >>= shift;
       weight_sum += w[i];
     }
     // for rounding.
@@ -127,7 +147,8 @@ struct State {
     for (size_t i = 0; i < kNumPredictors; i++) {
       sum += p[i] * w[i];
     }
-    return (sum * divlookup[weight_sum - 1]) >> 24;
+    JXL_DASSERT(weight_sum > 0 && weight_sum < 32);
+    return (sum * sum_div[weight_sum]) >> 24;
   }
 
   template <bool compute_properties>
@@ -147,7 +168,7 @@ struct State {
       // pred_errors[pos_NW] also contains the error of pixel WW.
       weights[i] = pred_errors[i][pos_N] + pred_errors[i][pos_NE] +
                    pred_errors[i][pos_NW];
-      weights[i] = ErrorWeight(weights[i], header.w[i]);
+      weights[i] = ErrorWeight(weights[i], i);
     }
 
     N = AddBits(N);
